@@ -2,6 +2,9 @@
 """
 Convert a LinkedIn "Save to PDF" export into a clean, single-column,
 ATS-friendly CV PDF.
+
+Usage:
+    python3 generate_ats_cv.py <input.pdf> <output.pdf> [--target-role "Role"]
 """
 import argparse
 import re
@@ -19,6 +22,8 @@ DATE_RANGE_RE = re.compile(
 YEARS_ONLY_RE = re.compile(r"^\d+\s+years?(\s+\d+\s+months?)?$")
 PAGE_FOOTER_RE = re.compile(r"^Page \d+ of \d+$")
 BULLET_PREFIX_RE = re.compile(r"^(?:[•●▪◦\-–—*]\s*)")
+HIGHLIGHT_TITLE_RE = re.compile(r"^[A-Z][A-Za-z0-9 &/()-]{2,50}:\s+.+")
+
 STACK_LINE_RE = re.compile(
     r"^(?:Core\s+)?(?:Tech(?:nology)?\s+)?Stack(?:\s*&\s*Tools)?\s*:\s*(.*)$",
     re.IGNORECASE,
@@ -27,6 +32,7 @@ TECH_HEADER_RE = re.compile(
     r"^(?:🛠️\s*)?Tech(?:nology)?\s*Stack(?:\s*(?:&|and)\s*Tools)?\s*:?\s*$",
     re.IGNORECASE,
 )
+
 KNOWN_TECH_TOKENS = [
     "Go", "Golang", "Gin", "Echo", "TypeScript", "JavaScript", "Node.js", "PHP",
     "Laravel", "Java", "Vue.js", "PostgreSQL", "MySQL", "MongoDB", "Redis",
@@ -35,6 +41,19 @@ KNOWN_TECH_TOKENS = [
     "Kubernetes", "GCP", "Docker", "Vault", "Bitbucket Pipelines", "Unleash",
     "Prometheus", "Grafana", "Alibaba Cloud", "Eclipse", "Swing",
 ]
+
+TECH_TOKEN_SET = {t.lower() for t in KNOWN_TECH_TOKENS}
+
+
+def clean_prose(text):
+    text = (text or "").replace("&amp;", "&")
+    text = re.sub(r"\bI worked I on\b", "I worked on", text)
+    text = re.sub(r"\bshipped a e POS MVP\b", "shipped a POS MVP", text)
+    text = re.sub(r"\bfinancial/\s+API\b", "financial/API", text)
+    text = re.sub(r"\bcommerce/\s*supply-chain\b", "commerce / supply-chain", text)
+    text = re.sub(r"\.{2,}", ".", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
 def join_wrapped(buf, addition):
@@ -123,8 +142,7 @@ def parse_main(lines):
     name = header_block[0] if header_block else ""
     location = header_block[-1] if len(header_block) > 1 else ""
     headline_lines = header_block[1:-1] if len(header_block) > 2 else []
-    headline_raw = " ".join(headline_lines).replace("&amp;", "&")
-    headline_raw = re.sub(r"\s+", " ", headline_raw).strip()
+    headline_raw = clean_prose(" ".join(headline_lines))
 
     body = lines[summary_idx:]
     sections = split_sections(body, ["Summary", "Experience", "Education"])
@@ -132,7 +150,7 @@ def parse_main(lines):
     summary = ""
     for l in sections.get("summary", []):
         summary = join_wrapped(summary, l)
-    summary = re.sub(r"\s+", " ", summary.replace("&amp;", "&")).strip()
+    summary = clean_prose(summary)
 
     edu_raw = []
     for l in sections.get("education", []):
@@ -160,10 +178,9 @@ def clean_headline(headline_raw):
 
 
 def extract_tech_tokens(text):
-    cleaned = text.replace("&amp;", "&")
+    cleaned = clean_prose(text)
     if "·" in cleaned or "," in cleaned:
-        parts = [p.strip() for p in re.split(r"[·,]", cleaned) if p.strip()]
-        return parts
+        return [p.strip() for p in re.split(r"[·,]", cleaned) if p.strip()]
     found = []
     for tok in sorted(KNOWN_TECH_TOKENS, key=len, reverse=True):
         if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", cleaned):
@@ -171,12 +188,26 @@ def extract_tech_tokens(text):
     return found
 
 
+def looks_like_tech_fragment(line):
+    tokens = [t.strip(".,· ").lower() for t in line.split() if t.strip(".,· ")]
+    if not tokens:
+        return False
+    tech_hits = sum(1 for t in tokens if t in TECH_TOKEN_SET)
+    return tech_hits >= 1 and tech_hits / len(tokens) >= 0.4
+
+
 def parse_experience(lines):
     date_idx = [i for i, l in enumerate(lines) if DATE_RANGE_RE.match(l)]
     roles = []
 
     def looks_like_company(line):
-        return bool(line) and not line.endswith(".") and not line[:1].islower()
+        if not line or line.endswith(".") or line[:1].islower():
+            return False
+        if STACK_LINE_RE.match(line) or TECH_HEADER_RE.match(line):
+            return False
+        if looks_like_tech_fragment(line):
+            return False
+        return True
 
     for n, d in enumerate(date_idx):
         title = lines[d - 1] if d - 1 >= 0 else ""
@@ -199,7 +230,7 @@ def parse_experience(lines):
                 back2 -= 1
             body_end = min(body_end, back2)
 
-        raw_body = [l.replace("&amp;", "&").strip() for l in lines[body_start:body_end] if l.strip()]
+        raw_body = [clean_prose(l) for l in lines[body_start:body_end] if l.strip()]
 
         bullets, tech = [], []
         buf = ""
@@ -209,7 +240,7 @@ def parse_experience(lines):
         for l in raw_body:
             if TECH_HEADER_RE.match(l):
                 if buf:
-                    bullets.append(buf.strip())
+                    bullets.append(clean_prose(buf))
                     buf = ""
                 in_tech = True
                 continue
@@ -217,7 +248,7 @@ def parse_experience(lines):
             m_stack = STACK_LINE_RE.match(l)
             if m_stack:
                 if buf:
-                    bullets.append(buf.strip())
+                    bullets.append(clean_prose(buf))
                     buf = ""
                 in_tech = True
                 tech.extend(extract_tech_tokens(m_stack.group(1)))
@@ -227,26 +258,27 @@ def parse_experience(lines):
                 tech.extend(extract_tech_tokens(l))
                 continue
 
-            has_bullet = bool(BULLET_PREFIX_RE.match(l))
+            has_explicit_bullet = bool(BULLET_PREFIX_RE.match(l))
             stripped = BULLET_PREFIX_RE.sub("", l).strip()
+            is_unbulleted_highlight = bool(HIGHLIGHT_TITLE_RE.match(stripped))
 
-            if has_bullet:
+            if has_explicit_bullet or is_unbulleted_highlight:
                 if buf:
-                    bullets.append(buf.strip())
+                    bullets.append(clean_prose(buf))
                 buf = stripped
                 in_bullets = True
             elif in_bullets and buf:
                 buf = join_wrapped(buf, stripped)
 
         if buf:
-            bullets.append(buf.strip())
+            bullets.append(clean_prose(buf))
 
         roles.append(
             {
                 "company": company,
-                "title": title,
+                "title": clean_prose(title),
                 "dates": lines[d],
-                "location": loc,
+                "location": clean_prose(loc),
                 "bullets": [b for b in bullets if b],
                 "tech": tech,
             }
@@ -257,12 +289,12 @@ def parse_experience(lines):
 def build_skills(sidebar_skills, roles):
     skills = []
     seen = set()
-    # Prioritize concrete engineering stack from roles first, then sidebar skills
     for s in [t for r in roles for t in r["tech"]] + sidebar_skills:
-        key = s.lower().strip()
-        if key and key not in seen and len(s) < 50:
+        cleaned = clean_prose(s)
+        key = cleaned.lower().strip()
+        if key and key not in seen and len(cleaned) < 50:
             seen.add(key)
-            skills.append(s)
+            skills.append(cleaned)
     return skills
 
 
@@ -348,9 +380,9 @@ def main():
     roles = parse_experience(main["experience_lines"])
 
     data = {
-        "name": main["name"],
+        "name": clean_prose(main["name"]),
         "headline": clean_headline(main["headline_raw"]),
-        "location": main["location"],
+        "location": clean_prose(main["location"]),
         "email": sidebar["email"],
         "links": sidebar["links"],
         "summary": main["summary"],
