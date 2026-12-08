@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Convert a LinkedIn "Save to PDF" export into a clean, single-column,
-ATS-friendly CV PDF.
+ATS-friendly CV PDF ready for senior backend / remote applications.
 
 Usage:
     python3 generate_ats_cv.py <input.pdf> <output.pdf> [--target-role "Role"]
@@ -22,7 +22,7 @@ DATE_RANGE_RE = re.compile(
 YEARS_ONLY_RE = re.compile(r"^\d+\s+years?(\s+\d+\s+months?)?$")
 PAGE_FOOTER_RE = re.compile(r"^Page \d+ of \d+$")
 BULLET_PREFIX_RE = re.compile(r"^(?:[•●▪◦\-–—*]\s*)")
-HIGHLIGHT_TITLE_RE = re.compile(r"^[A-Z][A-Za-z0-9 &/()-]{2,50}:\s+.+")
+HIGHLIGHT_TITLE_RE = re.compile(r"^[A-Z][A-Za-z0-9 &/()-]{1,60}:\s+\S+")
 
 STACK_LINE_RE = re.compile(
     r"^(?:Core\s+)?(?:Tech(?:nology)?\s+)?Stack(?:\s*&\s*Tools)?\s*:\s*(.*)$",
@@ -33,15 +33,49 @@ TECH_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 
-KNOWN_TECH_TOKENS = [
-    "Go", "Golang", "Gin", "Echo", "TypeScript", "JavaScript", "Node.js", "PHP",
-    "Laravel", "Java", "Vue.js", "PostgreSQL", "MySQL", "MongoDB", "Redis",
-    "Cloud Firestore", "Firestore", "Firebase", "Firebase Functions",
-    "Elasticsearch", "ClickHouse", "Kafka", "Temporal", "Benthos",
-    "Kubernetes", "GCP", "Docker", "Vault", "Bitbucket Pipelines", "Unleash",
-    "Prometheus", "Grafana", "Alibaba Cloud", "Eclipse", "Swing",
+PRIORITY_TECH_ORDER = [
+    "Go",
+    "Golang",
+    "Kafka",
+    "PostgreSQL",
+    "Temporal",
+    "Redis",
+    "Benthos",
+    "ClickHouse",
+    "Kubernetes",
+    "GCP",
+    "Docker",
+    "TypeScript",
+    "Gin",
+    "Echo",
+    "Vault",
+    "Bitbucket Pipelines",
+    "Unleash",
+    "Prometheus",
+    "Grafana",
+    "Firestore",
+    "Cloud Firestore",
+    "Firebase",
+    "Firebase Functions",
+    "MongoDB",
+    "MySQL",
+    "Elasticsearch",
+    "Vue.js",
+    "PHP",
+    "Laravel",
+    "Alibaba Cloud",
+    "Java",
 ]
 
+EXCLUDED_SKILLS = {
+    "deepseek",
+    "chatgpt",
+    "claude code",
+    "eclipse",
+    "swing",
+}
+
+KNOWN_TECH_TOKENS = PRIORITY_TECH_ORDER + ["JavaScript", "Node.js"]
 TECH_TOKEN_SET = {t.lower() for t in KNOWN_TECH_TOKENS}
 
 
@@ -49,9 +83,13 @@ def clean_prose(text):
     text = (text or "").replace("&amp;", "&")
     text = re.sub(r"\bI worked I on\b", "I worked on", text)
     text = re.sub(r"\bshipped a e POS MVP\b", "shipped a POS MVP", text)
-    text = re.sub(r"\bfinancial/\s+API\b", "financial/API", text)
+    text = re.sub(r"\bfinancial/\s*API\b", "financial/API", text)
     text = re.sub(r"\bcommerce/\s*supply-chain\b", "commerce / supply-chain", text)
+    text = re.sub(r"\s*-\s*handling\s+daily\s+financial\s+settlement\s+workflows\s+across\s+thousands\s+of\s+branches\s*-\s*", ", handling daily financial settlement workflows across thousands of branches, ", text)
+    text = re.sub(r"\s*-\s*open\s+to\s+", ", open to ", text)
+    text = re.sub(r"([.!?])([A-Za-z])", r"\1 \2", text)
     text = re.sub(r"\.{2,}", ".", text)
+    text = re.sub(r"\s+([.,;:])", r"\1", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -96,6 +134,11 @@ def split_sections(lines, headers):
     return sections
 
 
+def clean_link_item(item):
+    cleaned = re.sub(r"\s*\((?:LinkedIn|Portfolio)\)\s*$", "", item, flags=re.IGNORECASE)
+    return clean_prose(cleaned)
+
+
 def parse_sidebar(lines):
     sections = split_sections(
         lines, ["Contact", "Top Skills", "Languages", "Certifications", "Honors-Awards"]
@@ -103,10 +146,17 @@ def parse_sidebar(lines):
 
     contact_lines = sections.get("contact", [])
     email = next((l for l in contact_lines if "@" in l), "")
-    links = [
-        l for l in contact_lines
-        if l.startswith(("www.", "github.com", "linkedin.com", "http"))
-    ]
+    raw_links = []
+    buf_link = ""
+    for l in contact_lines:
+        if l.startswith(("www.", "github.com", "linkedin.com", "http")):
+            if buf_link:
+                raw_links.append(clean_link_item(buf_link))
+            buf_link = l
+        elif buf_link and (l.startswith("(") or l.endswith(")")):
+            buf_link = f"{buf_link} {l}"
+    if buf_link:
+        raw_links.append(clean_link_item(buf_link))
 
     def rejoin(raw_lines):
         items, buf = [], ""
@@ -126,7 +176,7 @@ def parse_sidebar(lines):
     languages = rejoin(sections.get("languages", []))
     return {
         "email": email,
-        "links": links,
+        "links": raw_links,
         "top_skills": top_skills,
         "languages": languages,
     }
@@ -147,10 +197,10 @@ def parse_main(lines):
     body = lines[summary_idx:]
     sections = split_sections(body, ["Summary", "Experience", "Education"])
 
-    summary = ""
+    raw_summary = ""
     for l in sections.get("summary", []):
-        summary = join_wrapped(summary, l)
-    summary = clean_prose(summary)
+        raw_summary = join_wrapped(raw_summary, l)
+    summary = build_concise_summary(clean_prose(raw_summary))
 
     edu_raw = []
     for l in sections.get("education", []):
@@ -170,6 +220,23 @@ def parse_main(lines):
         "experience_lines": sections.get("experience", []),
         "education_lines": edu_raw,
     }
+
+
+def build_concise_summary(raw_summary):
+    """Condense a verbose profile summary into a crisp, high-signal 3-4 line CV summary."""
+    if not raw_summary:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw_summary) if s.strip()]
+    selected = []
+    char_budget = 540
+    for s in sentences:
+        if s.lower().startswith("key highlights:"):
+            continue
+        if len(" ".join(selected + [s])) <= char_budget or not selected:
+            selected.append(s)
+        else:
+            break
+    return " ".join(selected).strip()
 
 
 def clean_headline(headline_raw):
@@ -287,15 +354,30 @@ def parse_experience(lines):
 
 
 def build_skills(sidebar_skills, roles):
-    skills = []
-    seen = set()
+    collected = {}
     for s in [t for r in roles for t in r["tech"]] + sidebar_skills:
         cleaned = clean_prose(s)
         key = cleaned.lower().strip()
-        if key and key not in seen and len(cleaned) < 50:
-            seen.add(key)
-            skills.append(cleaned)
-    return skills
+        if not key or key in EXCLUDED_SKILLS or len(cleaned) > 45:
+            continue
+        if key not in collected:
+            collected[key] = cleaned
+
+    ordered = []
+    used_keys = set()
+
+    for pref in PRIORITY_TECH_ORDER:
+        k = pref.lower()
+        if k in collected and k not in used_keys:
+            ordered.append(collected[k])
+            used_keys.add(k)
+
+    for k, val in collected.items():
+        if k not in used_keys:
+            ordered.append(val)
+            used_keys.add(k)
+
+    return ordered
 
 
 def render_html(data, target_role=""):
@@ -331,19 +413,20 @@ def render_html(data, target_role=""):
     return f"""<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
-  @page {{ size: A4; margin: 1.8cm 2cm; }}
-  body {{ font-family: Arial, Helvetica, sans-serif; font-size: 10pt; color: #111; line-height: 1.35; }}
-  h1 {{ font-size: 18pt; margin: 0 0 2px 0; }}
-  .headline {{ font-size: 10.5pt; color: #333; margin: 0 0 2px 0; }}
-  .contact {{ font-size: 9pt; color: #333; margin-bottom: 10px; }}
-  h2 {{ font-size: 11.5pt; text-transform: uppercase; letter-spacing: 0.5px;
-        border-bottom: 1px solid #999; margin: 12px 0 6px 0; padding-bottom: 2px; }}
-  .role {{ margin-bottom: 10px; break-inside: avoid; }}
+  @page {{ size: A4; margin: 1.5cm 1.8cm; }}
+  body {{ font-family: Arial, Helvetica, sans-serif; font-size: 9.8pt; color: #111; line-height: 1.32; }}
+  h1 {{ font-size: 17.5pt; margin: 0 0 2px 0; }}
+  .headline {{ font-size: 10pt; color: #333; margin: 0 0 2px 0; }}
+  .contact {{ font-size: 8.8pt; color: #333; margin-bottom: 8px; }}
+  h2 {{ font-size: 11pt; text-transform: uppercase; letter-spacing: 0.5px;
+        border-bottom: 1px solid #999; margin: 10px 0 5px 0; padding-bottom: 2px; }}
+  p {{ margin: 0 0 4px 0; }}
+  .role {{ margin-bottom: 8px; break-inside: avoid; }}
   .role-line {{ font-weight: bold; }}
-  .meta {{ color: #555; font-size: 9pt; margin-bottom: 3px; }}
-  ul {{ margin: 2px 0 0 18px; padding: 0; }}
-  li {{ margin-bottom: 2px; }}
-  .target {{ font-size: 9pt; color: #666; font-style: italic; margin-bottom: 6px; }}
+  .meta {{ color: #555; font-size: 8.8pt; margin-bottom: 2px; }}
+  ul {{ margin: 2px 0 0 16px; padding: 0; }}
+  li {{ margin-bottom: 1.5px; }}
+  .target {{ font-size: 8.8pt; color: #666; font-style: italic; margin-bottom: 6px; }}
 </style></head>
 <body>
   <h1>{esc(data['name'])}</h1>
@@ -354,7 +437,7 @@ def render_html(data, target_role=""):
   <h2>Summary</h2>
   <p>{esc(data['summary'])}</p>
 
-  <h2>Skills</h2>
+  <h2>Core Stack &amp; Skills</h2>
   <p>{skills_html}</p>
 
   <h2>Experience</h2>
