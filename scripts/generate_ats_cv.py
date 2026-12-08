@@ -2,80 +2,69 @@
 """
 Convert a LinkedIn "Save to PDF" export into a clean, single-column,
 ATS-friendly CV PDF.
-
-Usage:
-    python3 generate_ats_cv.py <input.pdf> <output.pdf> [target_role]
-
-Approach:
-  1. LinkedIn's export renders a dark sidebar (Contact/Skills/Languages/
-     Certifications/Honors) next to a main column (Name/Summary/Experience/
-     Education). A naive PDF-to-text pass interleaves both columns line by
-     line into gibberish. We split each page by x-coordinate first, then
-     extract text per column so the reading order stays correct.
-  2. The sidebar and main column are parsed into sections using LinkedIn's
-     standard headers.
-  3. Rule-based cleanup removes noisy/irrelevant fields, de-duplicates
-     repeated buzzwords, trims an over-stuffed headline, and builds a single
-     explicit Skills list from both the sidebar and each role's tech stack.
-  4. The result is rendered as plain single-column HTML (no tables, no text
-     boxes, no icons-as-content) and converted to PDF with WeasyPrint, which
-     produces text-selectable, parser-friendly PDF output.
 """
+import argparse
 import re
-import sys
 from pathlib import Path
 
 import pdfplumber
 from weasyprint import HTML
 
 SIDEBAR_SPLIT_X = 190
-MAX_HEADLINE_SEGMENTS = 3
-DROP_SECTIONS = {"certifications", "honors-awards"}
+MAX_HEADLINE_SEGMENTS = 5
 
 DATE_RANGE_RE = re.compile(
-    r"^[A-Za_]*[A-Za-z]+\s+\d{4}\s*-\s*(Present|[A-Za-z]+\s+\d{4})\s*\(.*\)\s*$"
+    r"^[A-Za-z]+\s+\d{4}\s*-\s*(Present|[A-Za-z]+\s+\d{4})\s*\(.*\)\s*$"
 )
 YEARS_ONLY_RE = re.compile(r"^\d+\s+years?(\s+\d+\s+months?)?$")
 PAGE_FOOTER_RE = re.compile(r"^Page \d+ of \d+$")
-# LinkedIn's PDF export sometimes renders a bullet glyph (e.g. a sparkle icon)
-# as a stray 1-2 letter text fragment on its own line; drop those.
-GLYPH_ARTIFACT_RE = re.compile(r"^[A-Za-z]{1,2}$")
+BULLET_PREFIX_RE = re.compile(r"^(?:[•●▪◦\-–—*]\s*)")
+STACK_LINE_RE = re.compile(
+    r"^(?:Core\s+)?(?:Tech(?:nology)?\s+)?Stack(?:\s*&\s*Tools)?\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+TECH_HEADER_RE = re.compile(
+    r"^(?:🛠️\s*)?Tech(?:nology)?\s*Stack(?:\s*(?:&|and)\s*Tools)?\s*:?\s*$",
+    re.IGNORECASE,
+)
+KNOWN_TECH_TOKENS = [
+    "Go", "Golang", "Gin", "Echo", "TypeScript", "JavaScript", "Node.js", "PHP",
+    "Laravel", "Java", "Vue.js", "PostgreSQL", "MySQL", "MongoDB", "Redis",
+    "Cloud Firestore", "Firestore", "Firebase", "Firebase Functions",
+    "Elasticsearch", "ClickHouse", "Kafka", "Temporal", "Benthos",
+    "Kubernetes", "GCP", "Docker", "Vault", "Bitbucket Pipelines", "Unleash",
+    "Prometheus", "Grafana", "Alibaba Cloud", "Eclipse", "Swing",
+]
 
 
 def join_wrapped(buf, addition):
-    """Join a line-wrapped continuation, collapsing a trailing soft hyphen
-    (e.g. "non-" + "performing" -> "non-performing" instead of "non- performing")."""
     addition = addition.strip()
+    if not addition:
+        return buf
     if buf.endswith("-") and addition[:1].islower():
         return buf + addition
     return f"{buf} {addition}" if buf else addition
 
 
 def extract_columns(pdf_path):
-    """Return (sidebar_text, main_text) preserving each column's reading order."""
     sidebar_lines, main_lines = [], []
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:
             w, h = page.width, page.height
             left = page.crop((0, 0, SIDEBAR_SPLIT_X, h)).extract_text() or ""
             right = page.crop((SIDEBAR_SPLIT_X, 0, w, h)).extract_text() or ""
-            sidebar_lines += [
-                ln.strip()
-                for ln in left.splitlines()
-                if ln.strip() and not GLYPH_ARTIFACT_RE.match(ln.strip())
-            ]
-            main_lines += [
-                ln.strip()
-                for ln in right.splitlines()
-                if ln.strip()
-                and not PAGE_FOOTER_RE.match(ln.strip())
-                and not GLYPH_ARTIFACT_RE.match(ln.strip())
-            ]
+            for ln in left.splitlines():
+                s = ln.strip()
+                if s and not PAGE_FOOTER_RE.match(s):
+                    sidebar_lines.append(s)
+            for ln in right.splitlines():
+                s = ln.strip()
+                if s and not PAGE_FOOTER_RE.match(s):
+                    main_lines.append(s)
     return sidebar_lines, main_lines
 
 
 def split_sections(lines, headers):
-    """Split a flat list of lines into {header: [lines]} using exact-match header lines."""
     sections, current = {}, None
     header_set = {h.lower() for h in headers}
     for ln in lines:
@@ -95,10 +84,12 @@ def parse_sidebar(lines):
 
     contact_lines = sections.get("contact", [])
     email = next((l for l in contact_lines if "@" in l), "")
-    links = [l for l in contact_lines if l.startswith(("www.", "github.com", "http"))]
+    links = [
+        l for l in contact_lines
+        if l.startswith(("www.", "github.com", "linkedin.com", "http"))
+    ]
 
     def rejoin(raw_lines):
-        """Merge a sidebar's word-wrapped bullet list back into single entries."""
         items, buf = [], ""
         for l in raw_lines:
             open_parens = buf.count("(") - buf.count(")")
@@ -114,11 +105,15 @@ def parse_sidebar(lines):
 
     top_skills = rejoin(sections.get("top skills", []))
     languages = rejoin(sections.get("languages", []))
-    return {"email": email, "links": links, "top_skills": top_skills, "languages": languages}
+    return {
+        "email": email,
+        "links": links,
+        "top_skills": top_skills,
+        "languages": languages,
+    }
 
 
 def parse_main(lines):
-    # Find "Summary" header to split off the profile header block (name/headline/location)
     try:
         summary_idx = next(i for i, l in enumerate(lines) if l.strip().lower() == "summary")
     except StopIteration:
@@ -128,73 +123,59 @@ def parse_main(lines):
     name = header_block[0] if header_block else ""
     location = header_block[-1] if len(header_block) > 1 else ""
     headline_lines = header_block[1:-1] if len(header_block) > 2 else []
-    headline_raw = " ".join(headline_lines).replace("  ", " ").strip()
+    headline_raw = " ".join(headline_lines).replace("&amp;", "&")
+    headline_raw = re.sub(r"\s+", " ", headline_raw).strip()
 
     body = lines[summary_idx:]
     sections = split_sections(body, ["Summary", "Experience", "Education"])
+
     summary = ""
     for l in sections.get("summary", []):
         summary = join_wrapped(summary, l)
-    summary = summary.strip()
-    experience_lines = sections.get("experience", [])
-    education_lines = sections.get("education", [])
+    summary = re.sub(r"\s+", " ", summary.replace("&amp;", "&")).strip()
+
+    edu_raw = []
+    for l in sections.get("education", []):
+        if not edu_raw or l[:1].islower():
+            if edu_raw:
+                edu_raw[-1] = join_wrapped(edu_raw[-1], l)
+            else:
+                edu_raw.append(l)
+        else:
+            edu_raw.append(l)
 
     return {
         "name": name,
         "headline_raw": headline_raw,
         "location": location,
         "summary": summary,
-        "experience_lines": experience_lines,
-        "education_lines": education_lines,
+        "experience_lines": sections.get("experience", []),
+        "education_lines": edu_raw,
     }
 
 
 def clean_headline(headline_raw):
     segments = [s.strip(" |") for s in headline_raw.split("|") if s.strip(" |")]
-    trimmed = segments[:MAX_HEADLINE_SEGMENTS]
-    return " | ".join(trimmed)
+    return " | ".join(segments[:MAX_HEADLINE_SEGMENTS])
 
 
-def clean_summary(summary):
-    text = summary.replace("&amp;", "&")
-    text = re.sub(r"\s+", " ", text).strip()
-    # Collapse repeated "AI-Augmented"/"AI-augmented" style buzzword drumming to one mention
-    matches = list(re.finditer(r"AI[- ]?[Aa]ugmented", text))
-    if len(matches) > 1:
-        keep_end = matches[0].end()
-        first_part = text[:keep_end]
-        rest = text[keep_end:]
-        rest = re.sub(r"\bAI[- ]?[Aa]ugmented\b", "AI-assisted", rest)
-        text = first_part + rest
-    return text
-
-
-TECH_LABEL_RE = re.compile(
-    r"^(Languages? & Frameworks|Databases?|Infrastructure(?:\s*&\s*Tools)?|Stack)\s*:\s*(.+)$",
-    re.IGNORECASE,
-)
-TECH_HEADER_RE = re.compile(
-    r"^Tech(nology)?\s*Stack(\s*(&|and)\s*Tools)?\s*:?\s*$", re.IGNORECASE
-)
-
-
-def is_tech_header(line):
-    # e.g. "✨ Tech Stack & Tools:" -- strip the leading emoji/symbol first so
-    # we only match the standalone section header, not a bullet title like
-    # "Tech Stack Evolution:" which merely contains the same words.
-    stripped = re.sub(r"^[^A-Za-z]+", "", line).strip()
-    return bool(TECH_HEADER_RE.match(stripped))
+def extract_tech_tokens(text):
+    cleaned = text.replace("&amp;", "&")
+    if "·" in cleaned or "," in cleaned:
+        parts = [p.strip() for p in re.split(r"[·,]", cleaned) if p.strip()]
+        return parts
+    found = []
+    for tok in sorted(KNOWN_TECH_TOKENS, key=len, reverse=True):
+        if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", cleaned):
+            found.append(tok)
+    return found
 
 
 def parse_experience(lines):
-    """Split the Experience section into individual role entries."""
     date_idx = [i for i, l in enumerate(lines) if DATE_RANGE_RE.match(l)]
     roles = []
 
     def looks_like_company(line):
-        # A real company/header line is Title-Case-ish and not a stray tail
-        # end of the previous role's closing paragraph (which ends in "." or
-        # continues mid-sentence in lowercase).
         return bool(line) and not line.endswith(".") and not line[:1].islower()
 
     for n, d in enumerate(date_idx):
@@ -206,14 +187,11 @@ def parse_experience(lines):
         if back >= 0 and looks_like_company(lines[back]):
             company = lines[back]
         elif roles:
-            # Second+ role grouped under one company header (LinkedIn only
-            # prints the company name once for consecutive roles there).
             company = roles[-1]["company"]
 
         loc = lines[d + 1] if d + 1 < len(lines) else ""
         body_start = d + 2
         body_end = date_idx[n + 1] - 1 if n + 1 < len(date_idx) else len(lines)
-        # walk back from body_end to exclude the next role's company/title lines already claimed
         if n + 1 < len(date_idx):
             next_d = date_idx[n + 1]
             back2 = next_d - 2
@@ -221,36 +199,45 @@ def parse_experience(lines):
                 back2 -= 1
             body_end = min(body_end, back2)
 
-        raw_body = [l for l in lines[body_start:body_end] if l]
+        raw_body = [l.replace("&amp;", "&").strip() for l in lines[body_start:body_end] if l.strip()]
 
         bullets, tech = [], []
         buf = ""
-        # intro: free-text paragraph before the first bullet (dropped, bullets
-        # already restate the same impact) -> bullets -> techblock (once a
-        # "Tech Stack" style line appears, the rest of the role is tech/fluff)
-        mode = "intro"
+        in_bullets = False
+        in_tech = False
+
         for l in raw_body:
-            stripped = l.lstrip("-•* ").strip()
-            if is_tech_header(l):
-                mode = "techblock"
-                continue
-            m = TECH_LABEL_RE.match(stripped)
-            if m:
-                mode = "techblock"
-                tech.extend(part.strip() for part in m.group(2).split(",") if part.strip())
-                continue
-            if mode == "techblock":
-                # short orphan continuation of a wrapped tech line, e.g. "(Feature Flags)"
-                if tech and len(l) < 40 and not l.endswith("."):
-                    tech[-1] = tech[-1] + " " + l.strip()
-                continue
-            if l.startswith("- "):
-                mode = "bullets"
+            if TECH_HEADER_RE.match(l):
                 if buf:
                     bullets.append(buf.strip())
-                buf = l[2:].strip()
-            elif mode == "bullets" and buf:
-                buf = join_wrapped(buf, l)
+                    buf = ""
+                in_tech = True
+                continue
+
+            m_stack = STACK_LINE_RE.match(l)
+            if m_stack:
+                if buf:
+                    bullets.append(buf.strip())
+                    buf = ""
+                in_tech = True
+                tech.extend(extract_tech_tokens(m_stack.group(1)))
+                continue
+
+            if in_tech:
+                tech.extend(extract_tech_tokens(l))
+                continue
+
+            has_bullet = bool(BULLET_PREFIX_RE.match(l))
+            stripped = BULLET_PREFIX_RE.sub("", l).strip()
+
+            if has_bullet:
+                if buf:
+                    bullets.append(buf.strip())
+                buf = stripped
+                in_bullets = True
+            elif in_bullets and buf:
+                buf = join_wrapped(buf, stripped)
+
         if buf:
             bullets.append(buf.strip())
 
@@ -270,9 +257,10 @@ def parse_experience(lines):
 def build_skills(sidebar_skills, roles):
     skills = []
     seen = set()
-    for s in sidebar_skills + [t for r in roles for t in r["tech"]]:
+    # Prioritize concrete engineering stack from roles first, then sidebar skills
+    for s in [t for r in roles for t in r["tech"]] + sidebar_skills:
         key = s.lower().strip()
-        if key and key not in seen and len(s) < 40:
+        if key and key not in seen and len(s) < 50:
             seen.add(key)
             skills.append(s)
     return skills
@@ -302,21 +290,25 @@ def render_html(data, target_role=""):
     languages_html = ", ".join(esc(l) for l in data["languages"])
     skills_html = ", ".join(esc(s) for s in data["skills"])
     links_html = " | ".join(esc(l) for l in data["links"])
-    target_note = f"<div class=\"target\">Target role: {esc(target_role)}</div>" if target_role else ""
+    target_note = (
+        f'<div class="target">Target role: {esc(target_role)}</div>'
+        if target_role
+        else ""
+    )
 
     return f"""<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
-  @page {{ size: A4; margin: 2cm; }}
-  body {{ font-family: Arial, Helvetica, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.35; }}
+  @page {{ size: A4; margin: 1.8cm 2cm; }}
+  body {{ font-family: Arial, Helvetica, sans-serif; font-size: 10pt; color: #111; line-height: 1.35; }}
   h1 {{ font-size: 18pt; margin: 0 0 2px 0; }}
-  .headline {{ font-size: 11pt; color: #333; margin: 0 0 2px 0; }}
-  .contact {{ font-size: 9.5pt; color: #333; margin-bottom: 10px; }}
-  h2 {{ font-size: 12pt; text-transform: uppercase; letter-spacing: 0.5px;
-        border-bottom: 1px solid #999; margin: 14px 0 6px 0; padding-bottom: 2px; }}
-  .role {{ margin-bottom: 10px; }}
+  .headline {{ font-size: 10.5pt; color: #333; margin: 0 0 2px 0; }}
+  .contact {{ font-size: 9pt; color: #333; margin-bottom: 10px; }}
+  h2 {{ font-size: 11.5pt; text-transform: uppercase; letter-spacing: 0.5px;
+        border-bottom: 1px solid #999; margin: 12px 0 6px 0; padding-bottom: 2px; }}
+  .role {{ margin-bottom: 10px; break-inside: avoid; }}
   .role-line {{ font-weight: bold; }}
-  .meta {{ color: #555; font-size: 9.5pt; margin-bottom: 3px; }}
+  .meta {{ color: #555; font-size: 9pt; margin-bottom: 3px; }}
   ul {{ margin: 2px 0 0 18px; padding: 0; }}
   li {{ margin-bottom: 2px; }}
   .target {{ font-size: 9pt; color: #666; font-style: italic; margin-bottom: 6px; }}
@@ -344,14 +336,13 @@ def render_html(data, target_role=""):
 
 
 def main():
-    if len(sys.argv) < 3:
-        print("Usage: generate_ats_cv.py <input.pdf> <output.pdf> [target_role]", file=sys.stderr)
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Generate ATS-friendly CV PDF from LinkedIn PDF.")
+    parser.add_argument("input_pdf", help="Path to LinkedIn PDF export")
+    parser.add_argument("output_pdf", help="Path to output ATS CV PDF")
+    parser.add_argument("--target-role", default="", help="Optional target role label")
+    args = parser.parse_args()
 
-    input_pdf, output_pdf = sys.argv[1], sys.argv[2]
-    target_role = sys.argv[3] if len(sys.argv) > 3 else ""
-
-    sidebar_lines, main_lines = extract_columns(input_pdf)
+    sidebar_lines, main_lines = extract_columns(args.input_pdf)
     sidebar = parse_sidebar(sidebar_lines)
     main = parse_main(main_lines)
     roles = parse_experience(main["experience_lines"])
@@ -362,17 +353,17 @@ def main():
         "location": main["location"],
         "email": sidebar["email"],
         "links": sidebar["links"],
-        "summary": clean_summary(main["summary"]),
+        "summary": main["summary"],
         "skills": build_skills(sidebar["top_skills"], roles),
         "roles": roles,
         "education_lines": main["education_lines"],
         "languages": sidebar["languages"],
     }
 
-    html = render_html(data, target_role)
-    Path(output_pdf).parent.mkdir(parents=True, exist_ok=True)
-    HTML(string=html).write_pdf(output_pdf)
-    print(f"Wrote {output_pdf}")
+    html = render_html(data, args.target_role)
+    Path(args.output_pdf).parent.mkdir(parents=True, exist_ok=True)
+    HTML(string=html).write_pdf(args.output_pdf)
+    print(f"Wrote {args.output_pdf}")
 
 
 if __name__ == "__main__":
